@@ -14,3 +14,4 @@
           root: default
           global: true
           nested: true
+          readme: true

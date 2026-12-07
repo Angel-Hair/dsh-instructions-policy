@@ -10,7 +10,7 @@
 
 import { readFile, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import type { ResolvedConfig } from './config.ts'
+import { baselineCandidateNames, type ResolvedConfig } from './config.ts'
 import {
   ancestorChain,
   attachmentDisplayPath,
@@ -177,11 +177,6 @@ async function readAttachmentFile(
   }
 }
 
-/** Ordered candidate file names for one project directory. */
-export function candidateNames(config: ResolvedConfig): string[] {
-  return [...config.candidates, ...config.localCandidates]
-}
-
 interface Grouped {
   file: InstructionFile
   group: string
@@ -306,7 +301,7 @@ export async function discoverBaseline(
       })
       continue
     }
-    for (const candidate of candidateNames(config)) {
+    for (const candidate of baselineCandidateNames(config)) {
       const absolutePath = join(absoluteDir, candidate)
       const file = await readInstructionFile(absolutePath, config, fileSystem, signal)
       if (file === undefined) continue
@@ -331,6 +326,7 @@ export async function discoverBaseline(
  * @param projectRoot - project root, used for display paths.
  * @param fileSystem - optional provider.
  * @param signal - cancellation.
+ * @param candidates - candidate names allowed here, in load order.
  * @returns files in candidate order, deduplicated within this directory.
  */
 export async function discoverScope(
@@ -339,9 +335,10 @@ export async function discoverScope(
   projectRoot: string,
   fileSystem: FileSystem | undefined,
   signal: AbortSignal | undefined,
+  candidates: readonly string[],
 ): Promise<InstructionFile[]> {
   const grouped: Grouped[] = []
-  for (const candidate of candidateNames(config)) {
+  for (const candidate of candidates) {
     const absolutePath = join(directory, candidate)
     const file = await readInstructionFile(absolutePath, config, fileSystem, signal)
     if (file === undefined) continue

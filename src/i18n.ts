@@ -54,6 +54,10 @@ export interface Messages {
   readonly rootCustom: (name: string) => string
   readonly globalLabel: string
   readonly nestedLabel: string
+  /** `policy.readme` label; a sub-switch of subdirectory discovery. */
+  readonly readmeLabel: string
+  /** Suffix shown when a sub-switch cannot take effect because its parent is off. */
+  readonly inactiveSuffix: string
   readonly on: string
   readonly off: string
   readonly lockedNotice: string
@@ -75,7 +79,12 @@ export interface Messages {
   readonly usageRoot: string
   readonly usageCustomRoot: string
   readonly usageAttach: string
+  readonly usageReadme: string
   readonly usageShow: string
+  /** Refusal when a sub-switch is written while its parent is off. */
+  readonly parentOffError: string
+  /** Note appended when a command requests a forced re-check. */
+  readonly sweepBackfill: string
   readonly unsupportedType: string
   readonly exceedsSource: string
   readonly lengthMismatch: string
@@ -95,10 +104,12 @@ export const MESSAGES: Record<CommandLocale, Messages> = {
     rootCustom: name => `custom (${name})`,
     globalLabel: 'user-global',
     nestedLabel: 'subdirectory discovery',
+    readmeLabel: 'subdirectory README',
+    inactiveSuffix: ' (inactive while subdirectory discovery is off)',
     on: 'on',
     off: 'off',
     lockedNotice: 'root, file, and the user-global switch are locked after the first turn.',
-    changeHint: 'Use /instructions root|global|nested to change this session.',
+    changeHint: 'Use /instructions root|global|nested|readme to change this session.',
     projectRoot: path => `project root: ${path}`,
     files: paths => paths.length === 0 ? 'files: none' : `files: ${paths.join(', ')}`,
     notLoaded: paths => `not loaded (budget): ${paths.join(', ')}`,
@@ -108,12 +119,15 @@ export const MESSAGES: Record<CommandLocale, Messages> = {
     problemOutside: 'outside the project root',
     detailsUnavailable: reason => `details unavailable: ${reason}`,
     lockedError: 'The instruction root and user-global switch are locked after the first turn; only nested discovery stays switchable.',
-    usageNested: 'Usage: /instructions nested on|off',
+    usageNested: 'Usage: /instructions nested on [backfill] | /instructions nested off',
     usageGlobal: 'Usage: /instructions global on|off',
     usageRoot: 'Usage: /instructions root default | /instructions root custom <path>',
     usageCustomRoot: 'Usage: /instructions root custom <path>',
     usageAttach: 'Usage: /instructions root attach <attachmentId> <bytes> <name>',
-    usageShow: 'Usage: /instructions [show] | root default|custom <path> | global on|off | nested on|off',
+    usageReadme: 'Usage: /instructions readme on [backfill] | /instructions readme off',
+    usageShow: 'Usage: /instructions [show] | root default|custom <path> | global on|off | nested on [backfill]|off | readme on [backfill]|off',
+    parentOffError: 'Turn on subdirectory instructions first: /instructions nested on',
+    sweepBackfill: 'this step will re-check the directories touched so far',
     unsupportedType: 'unsupported file type: only .md, .markdown, and .txt are accepted',
     exceedsSource: 'attachment exceeds maxSourceBytes',
     lengthMismatch: 'attachment length does not match the uploaded size',
@@ -132,10 +146,12 @@ export const MESSAGES: Record<CommandLocale, Messages> = {
     rootCustom: name => `自定义 (${name})`,
     globalLabel: '用户级',
     nestedLabel: '子目录追加',
+    readmeLabel: '子目录 README',
+    inactiveSuffix: '（子目录追加关闭时不生效）',
     on: '开',
     off: '关',
     lockedNotice: '首个回合后，项目根、项目根文件与用户级开关已锁定。',
-    changeHint: '用 /instructions root|global|nested 修改本任务。',
+    changeHint: '用 /instructions root|global|nested|readme 修改本任务。',
     projectRoot: path => `项目根: ${path}`,
     files: paths => paths.length === 0 ? '已加载: 无' : `已加载: ${paths.join(', ')}`,
     notLoaded: paths => `因预算未加载: ${paths.join(', ')}`,
@@ -145,12 +161,15 @@ export const MESSAGES: Record<CommandLocale, Messages> = {
     problemOutside: '在项目根之外',
     detailsUnavailable: reason => `详情不可用: ${reason}`,
     lockedError: '首个回合后，项目根与用户级开关已锁定；只有子目录追加还能继续切换。',
-    usageNested: '用法: /instructions nested on|off',
+    usageNested: '用法: /instructions nested on [backfill] | /instructions nested off',
     usageGlobal: '用法: /instructions global on|off',
     usageRoot: '用法: /instructions root default | /instructions root custom <path>',
     usageCustomRoot: '用法: /instructions root custom <path>',
     usageAttach: '用法: /instructions root attach <attachmentId> <bytes> <name>',
-    usageShow: '用法: /instructions [show] | root default|custom <path> | global on|off | nested on|off',
+    usageReadme: '用法: /instructions readme on [backfill] | /instructions readme off',
+    usageShow: '用法: /instructions [show] | root default|custom <path> | global on|off | nested on [backfill]|off | readme on [backfill]|off',
+    parentOffError: '请先开启「子目录指令」: /instructions nested on',
+    sweepBackfill: '本步将补全之前触碰过的目录',
     unsupportedType: '不支持的文件类型：仅接受 .md、.markdown、.txt',
     exceedsSource: '附件超过 maxSourceBytes',
     lengthMismatch: '附件长度与上传大小不一致',

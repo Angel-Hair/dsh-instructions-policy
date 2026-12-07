@@ -22,7 +22,7 @@ async function fixture() {
   return { base, root, home, agents }
 }
 
-function mount({ cwd, config, official, attachments }) {
+function mount({ cwd, config, official, attachments, registered }) {
   const listeners = { preStep: [], tools: [] }
   const ctx = {
     on(event, fn) {
@@ -32,9 +32,13 @@ function mount({ cwd, config, official, attachments }) {
     get(name) {
       if (name === 'workingDirectory') return { ensure: async () => cwd }
       if (name === 'attachments') return attachments
+      if (name === 'commands' && registered !== undefined) {
+        return { register: (definition) => { registered.push(definition); return () => {} } }
+      }
       return undefined
     },
     logger: { warn() {} },
+    effect: (factory) => { factory() },
   }
   // Command-result copy is localized; pin English so text assertions do not
   // depend on the machine running the tests.
@@ -320,7 +324,7 @@ test('the host row registers the instructionsPolicy projection and disposes it',
   await Promise.resolve()
   assert.ok(captured, 'projection was not registered')
   assert.equal(captured.key, 'instructionsPolicy')
-  assert.equal(captured.stateVersion, 1)
+  assert.equal(captured.stateVersion, 3)
   assert.equal(captured.wire.summary, false)
   for (const dispose of disposers) dispose()
   await Promise.resolve()
@@ -500,11 +504,222 @@ test('nested discovery can be switched off and back on mid-session', async () =>
     const off = textOf(await runStep(listeners, agent, 3))
     assert.match(off, /Instructions removed/)
     assert.doesNotMatch(off, /DEEP RULES/)
+    // Re-opening is not a back-fill: the deeper directory waits for a touch.
     applyPolicyCommand(agent, 'nested on')
-    assert.match(textOf(await runStep(listeners, agent, 4)), /DEEP RULES/)
+    assert.doesNotMatch(textOf(await runStep(listeners, agent, 4)), /DEEP RULES/)
+    touch('deep/NOTE.md')
+    assert.match(textOf(await runStep(listeners, agent, 5)), /DEEP RULES/)
   } finally {
     await rm(fx.base, { recursive: true, force: true })
   }
+})
+
+test('subdirectory README files append by default and never join the baseline', async () => {
+  const fx = await fixture()
+  process.env.DSH_HOME = fx.home
+  process.env.DSH_AGENTS_HOME = fx.agents
+  try {
+    await writeFile(join(fx.root, 'README.md'), 'ROOT README')
+    await writeFile(join(fx.root, 'sub', 'deep', 'README.md'), 'DEEP README')
+    const cwd = join(fx.root, 'sub')
+    const agent = makeAgent()
+    const listeners = mount({ cwd, config: undefined })
+    const baseline = textOf(await runStep(listeners, agent))
+    assert.doesNotMatch(baseline, /ROOT README/)
+    touchFile(listeners, agent, join(cwd, 'deep', 'NOTE.md'))
+    const text = textOf(await runStep(listeners, agent, 2))
+    assert.match(text, /Additional instructions from: sub\/deep\/README\.md/)
+    assert.match(text, /DEEP README/)
+    assert.doesNotMatch(text, /ROOT README/)
+  } finally {
+    await rm(fx.base, { recursive: true, force: true })
+  }
+})
+
+test('the README candidate list is configurable', async () => {
+  const fx = await fixture()
+  process.env.DSH_HOME = fx.home
+  process.env.DSH_AGENTS_HOME = fx.agents
+  try {
+    await writeFile(join(fx.root, 'sub', 'deep', 'README.md'), 'PLAIN README')
+    await writeFile(join(fx.root, 'sub', 'deep', 'README.zh.md'), 'CHINESE README')
+    const cwd = join(fx.root, 'sub')
+    const agent = makeAgent()
+    const listeners = mount({
+      cwd,
+      config: { readmeInstructionFileCandidates: ['README.zh.md'] },
+    })
+    await runStep(listeners, agent)
+    touchFile(listeners, agent, join(cwd, 'deep', 'NOTE.md'))
+    const text = textOf(await runStep(listeners, agent, 2))
+    assert.match(text, /CHINESE README/)
+    assert.doesNotMatch(text, /PLAIN README/)
+  } finally {
+    await rm(fx.base, { recursive: true, force: true })
+  }
+})
+
+test('/instructions show lists the appended subdirectory README', async () => {
+  const fx = await fixture()
+  process.env.DSH_HOME = fx.home
+  process.env.DSH_AGENTS_HOME = fx.agents
+  try {
+    await writeFile(join(fx.root, 'sub', 'deep', 'README.md'), 'DEEP README')
+    const cwd = join(fx.root, 'sub')
+    const agent = makeAgent()
+    const registered = []
+    const listeners = mount({ cwd, config: undefined, registered })
+    await runStep(listeners, agent)
+    touchFile(listeners, agent, join(cwd, 'deep', 'NOTE.md'))
+    await runStep(listeners, agent, 2)
+
+    const shown = await registered[0].handler({ agent, rawInput: 'show' })
+    assert.equal(shown.kind, 'success')
+    assert.match(shown.text, /sub\/deep\/README\.md/)
+    assert.match(shown.text, /subdirectory README: on/)
+  } finally {
+    await rm(fx.base, { recursive: true, force: true })
+  }
+})
+
+test('readme off skips subdirectory README files', async () => {
+  const fx = await fixture()
+  process.env.DSH_HOME = fx.home
+  process.env.DSH_AGENTS_HOME = fx.agents
+  try {
+    await writeFile(join(fx.root, 'sub', 'deep', 'README.md'), 'DEEP README')
+    const cwd = join(fx.root, 'sub')
+    const agent = makeAgent()
+    const listeners = mount({ cwd, config: { policy: { readme: false } } })
+    await runStep(listeners, agent)
+    touchFile(listeners, agent, join(cwd, 'deep', 'NOTE.md'))
+    const text = textOf(await runStep(listeners, agent, 2))
+    assert.match(text, /DEEP RULES/)
+    assert.doesNotMatch(text, /DEEP README/)
+  } finally {
+    await rm(fx.base, { recursive: true, force: true })
+  }
+})
+
+test('README appending follows its parent switch', async () => {
+  const fx = await fixture()
+  process.env.DSH_HOME = fx.home
+  process.env.DSH_AGENTS_HOME = fx.agents
+  try {
+    await writeFile(join(fx.root, 'sub', 'deep', 'README.md'), 'DEEP README')
+    const cwd = join(fx.root, 'sub')
+    const agent = makeAgent()
+    const listeners = mount({ cwd, config: { policy: { nested: false, readme: true } } })
+    await runStep(listeners, agent)
+    touchFile(listeners, agent, join(cwd, 'deep', 'NOTE.md'))
+    const text = textOf(await runStep(listeners, agent, 2))
+    assert.doesNotMatch(text, /DEEP RULES/)
+    assert.doesNotMatch(text, /DEEP README/)
+  } finally {
+    await rm(fx.base, { recursive: true, force: true })
+  }
+})
+
+test('switching README off retracts it and a touch re-adds it', async () => {
+  const fx = await fixture()
+  process.env.DSH_HOME = fx.home
+  process.env.DSH_AGENTS_HOME = fx.agents
+  try {
+    await writeFile(join(fx.root, 'sub', 'deep', 'README.md'), 'DEEP README')
+    const cwd = join(fx.root, 'sub')
+    const agent = makeAgent()
+    const listeners = mount({ cwd, config: undefined })
+    await runStep(listeners, agent)
+    touchFile(listeners, agent, join(cwd, 'deep', 'NOTE.md'))
+    assert.match(textOf(await runStep(listeners, agent, 2)), /DEEP README/)
+
+    applyPolicyCommand(agent, 'readme off')
+    const off = textOf(await runStep(listeners, agent, 3))
+    assert.match(off, /Instructions removed: sub\/deep\/README\.md/)
+    assert.doesNotMatch(off, /DEEP README/)
+
+    applyPolicyCommand(agent, 'readme on')
+    assert.doesNotMatch(textOf(await runStep(listeners, agent, 4)), /DEEP README/)
+    touchFile(listeners, agent, join(cwd, 'deep', 'NOTE.md'))
+    assert.match(textOf(await runStep(listeners, agent, 5)), /DEEP README/)
+  } finally {
+    await rm(fx.base, { recursive: true, force: true })
+  }
+})
+
+test('a one-shot backfill re-checks known directories', async () => {
+  const fx = await fixture()
+  process.env.DSH_HOME = fx.home
+  process.env.DSH_AGENTS_HOME = fx.agents
+  try {
+    await writeFile(join(fx.root, 'sub', 'deep', 'README.md'), 'DEEP README')
+    const cwd = join(fx.root, 'sub')
+    const agent = makeAgent()
+    const registered = []
+    const listeners = mount({ cwd, config: undefined, registered })
+    await runStep(listeners, agent)
+    touchFile(listeners, agent, join(cwd, 'deep', 'NOTE.md'))
+    assert.match(textOf(await runStep(listeners, agent, 2)), /DEEP RULES/)
+
+    applyPolicyCommand(agent, 'nested off')
+    assert.doesNotMatch(textOf(await runStep(listeners, agent, 3)), /DEEP RULES/)
+
+    const enabled = await registered[0].handler({ agent, rawInput: 'nested on backfill' })
+    assert.equal(enabled.kind, 'success')
+    assert.match(enabled.text, /this step will re-check/)
+    applyPolicyCommand(agent, 'nested on backfill')
+
+    const text = textOf(await runStep(listeners, agent, 4))
+    assert.match(text, /DEEP RULES/)
+    assert.match(text, /DEEP README/)
+  } finally {
+    await rm(fx.base, { recursive: true, force: true })
+  }
+})
+
+test('a one-shot modifier is rejected when the switch goes off', async () => {
+  const fx = await fixture()
+  process.env.DSH_HOME = fx.home
+  process.env.DSH_AGENTS_HOME = fx.agents
+  try {
+    const registered = []
+    mount({ cwd: join(fx.root, 'sub'), config: undefined, registered })
+    const agent = makeAgent()
+    const result = await registered[0].handler({ agent, rawInput: 'nested off backfill' })
+    assert.equal(result.kind, 'error')
+    assert.match(result.text, /nested on \[backfill\]/)
+  } finally {
+    await rm(fx.base, { recursive: true, force: true })
+  }
+})
+
+test('a one-shot modifier never becomes policy on replay', async () => {
+  const { applyInstructionsArgs } = await import('../lib/policy.js')
+  const base = { root: 'default', file: null, global: true, nested: false, readme: true }
+  assert.deepEqual(applyInstructionsArgs(base, 'nested on backfill'), { ...base, nested: true })
+  assert.equal(applyInstructionsArgs(base, 'nested off backfill'), undefined)
+})
+
+test('a sub-switch command is refused while its parent is off', async () => {
+  const registered = []
+  const ctx = {
+    on: () => {},
+    get: (name) => {
+      if (name === 'commands') return { register: (definition) => { registered.push(definition); return () => {} } }
+      return undefined
+    },
+    logger: { warn() {} },
+    effect: (factory) => { factory() },
+  }
+  apply(ctx, { locale: 'en', policy: { nested: false } })
+  const agent = makeAgent()
+  const refused = await registered[0].handler({ agent, rawInput: 'readme on' })
+  assert.equal(refused.kind, 'error')
+  assert.match(refused.text, /nested on/)
+
+  const enabled = await registered[0].handler({ agent, rawInput: 'nested on' })
+  assert.equal(enabled.kind, 'success')
+  assert.match(enabled.text, /subdirectory README: on/)
 })
 
 test('/instructions locks root after the first turn but keeps nested switchable', async () => {
@@ -1399,7 +1614,7 @@ test('auto follows the language chosen in DSH', async () => {
   assert.equal(result.kind, 'success')
   assert.match(result.text, /^指令策略/)
   assert.match(result.text, /子目录追加: 关/)
-  assert.match(result.text, /用 \/instructions root\|global\|nested 修改本任务。/)
+  assert.match(result.text, /用 \/instructions root\|global\|nested\|readme 修改本任务。/)
 })
 
 test('an unsupported DSH language falls back to English instead of the system language', async () => {

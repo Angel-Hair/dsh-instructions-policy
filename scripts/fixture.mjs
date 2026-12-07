@@ -8,6 +8,12 @@
  * staged copy therefore strips `.template` and writes its own `.git/HEAD`
  * marker, outside the tracked tree.
  *
+ * Subdirectory-only candidates (README.md) follow the same rule, including the
+ * workspace README under `sub/` that acts as a negative control: it must never
+ * load because README appending never reaches the baseline chain. The staged
+ * documentation `README.md` at the fixture root keeps its real name and is not
+ * an instruction candidate.
+ *
  * Commands:
  *   check              validate the source without writing anything
  *   prepare            stage to `.tmp/instructions-fixture`
@@ -31,12 +37,21 @@ const DEFAULT_OUT = join(REPO, '.tmp', 'instructions-fixture')
 const DEFAULT_DIST = join(REPO, 'dist')
 const NAME = 'instructions-fixture'
 const TEMPLATE_SUFFIX = '.template'
+// Baseline candidates: every directory of the root-to-cwd chain loads these.
 const CANDIDATES = ['AGENTS.md', 'CLAUDE.md', 'AGENTS.local.md', 'CLAUDE.local.md']
+// Subdirectory-only candidates: appended when a deeper directory is touched.
+const NESTED_CANDIDATES = ['README.md']
+const TEMPLATE_TARGETS = new Set([...CANDIDATES, ...NESTED_CANDIDATES])
+// The staged documentation file keeps its real name but is never an instruction
+// candidate, so it is exempt from the template rule and from marker scanning.
+const DOC_README = 'README.md'
 const REQUIRED = [
   'README.md',
   'VERIFY.md',
   'verify-state.mjs',
   'CUSTOM_ROOT.md',
+  'sub/README.md.template',
+  'sub/deep/README.md.template',
   'sub/deep/note.txt',
   'sub/advanced/local/note.txt',
   'sub/advanced/escape/note.txt',
@@ -47,6 +62,8 @@ const EXPECTED_MARKERS = [
   'CUSTOM_MARKER_444',
   'SUB_MARKER_222',
   'DEEP_MARKER_333',
+  'WORKSPACE_README_MARKER_888',
+  'DEEP_README_MARKER_889',
   'LOCAL_AGENTS_MARKER_666',
   'LOCAL_OVERLAY_MARKER_667',
   'ESCAPE_MARKER_777',
@@ -112,9 +129,13 @@ async function check() {
       errors.push(`${file.rel}: candidate files must use the ${TEMPLATE_SUFFIX} suffix`)
       continue
     }
+    if (NESTED_CANDIDATES.includes(file.name) && file.rel !== DOC_README) {
+      errors.push(`${file.rel}: subdirectory-only candidates must use the ${TEMPLATE_SUFFIX} suffix`)
+      continue
+    }
     if (file.name.endsWith(TEMPLATE_SUFFIX)) {
       const staged = finalName(file.name)
-      if (!CANDIDATES.includes(staged)) {
+      if (!TEMPLATE_TARGETS.has(staged)) {
         errors.push(`${file.rel}: ${TEMPLATE_SUFFIX} is only valid on a candidate name`)
       } else {
         templates.push(file.rel)
@@ -140,8 +161,9 @@ async function check() {
   // marker names on purpose, so scanning them would report false duplicates.
   const markerFiles = new Map()
   for (const file of files) {
+    if (file.rel === DOC_README) continue
     const staged = finalName(file.name)
-    if (!CANDIDATES.includes(staged) && staged !== 'CUSTOM_ROOT.md') continue
+    if (!TEMPLATE_TARGETS.has(staged) && staged !== 'CUSTOM_ROOT.md') continue
     const content = await readFile(file.absolute, 'utf8')
     for (const marker of new Set(content.match(MARKER_RE) ?? [])) {
       const owners = markerFiles.get(marker) ?? []

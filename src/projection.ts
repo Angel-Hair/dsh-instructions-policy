@@ -16,7 +16,8 @@
  * @module dsh-instructions-policy/projection
  */
 
-import { mergePolicyConfig, resolveConfig, type Policy, type RawConfig } from './config.ts'
+import { CAP_IDS, evaluateCaps, type CapId, type CapReason } from './caps.ts'
+import { DEFAULT_POLICY, mergePolicyConfig, resolveConfig, type Policy, type RawConfig } from './config.ts'
 import { applyInstructionsArgs, INSTRUCTIONS_COMMAND } from './policy.ts'
 import type {
   LoaderLike,
@@ -55,6 +56,13 @@ export interface ProjectionLastCommand {
   seq: number
 }
 
+/** One capability as the chip consumes it. */
+export interface CapView {
+  readonly value: boolean
+  readonly canWrite: boolean
+  readonly why: CapReason | null
+}
+
 /** Public value consumed by the chip. */
 export interface PolicyProjectionView {
   policy: Policy
@@ -63,6 +71,8 @@ export interface PolicyProjectionView {
   projectRoot: string | undefined
   /** Model-facing paths, in load order. */
   loaded: string[]
+  /** Capability state derived on the host, so the chip reads rather than re-derives. */
+  caps: Record<CapId, CapView>
 }
 
 /** Host state folded over the complete session log. */
@@ -94,17 +104,35 @@ function isRootMode(value: unknown): value is Policy['root'] {
   return value === 'default' || value === 'custom' || value === 'off'
 }
 
-/** Normalize one policy snapshot from an instruction message or a projection cache. */
-function policyOf(value: unknown): Policy | undefined {
+/**
+ * Normalize one policy snapshot from an instruction message or a projection cache.
+ *
+ * A message recorded by an older plugin version has no `readme`: that field
+ * falls back to the policy already in force, so folding history never invents a
+ * switch value the session never had. A removed field (the former `recheck`) is
+ * ignored.
+ * @param value - the recorded snapshot.
+ * @param fallback - policy whose fields fill a snapshot that omits them.
+ * @returns the normalized policy, or undefined when the snapshot is unusable.
+ */
+function policyOf(value: unknown, fallback: Policy): Policy | undefined {
   if (!isRecord(value) || !isRootMode(value['root'])) return undefined
   const file = value['file']
   if (file !== null && typeof file !== 'string') return undefined
   if (typeof value['global'] !== 'boolean' || typeof value['nested'] !== 'boolean') return undefined
-  return { root: value['root'], file, global: value['global'], nested: value['nested'] }
+  const readme = value['readme'] === undefined ? fallback.readme : value['readme']
+  if (typeof readme !== 'boolean') return undefined
+  return { root: value['root'], file, global: value['global'], nested: value['nested'], readme }
 }
 
 function clonePolicy(policy: Policy): Policy {
-  return { root: policy.root, file: policy.file, global: policy.global, nested: policy.nested }
+  return {
+    root: policy.root,
+    file: policy.file,
+    global: policy.global,
+    nested: policy.nested,
+    readme: policy.readme,
+  }
 }
 
 function samePolicy(left: Policy, right: Policy): boolean {
@@ -112,6 +140,7 @@ function samePolicy(left: Policy, right: Policy): boolean {
     && left.file === right.file
     && left.global === right.global
     && left.nested === right.nested
+    && left.readme === right.readme
 }
 
 function sameLoaded(left: readonly LoadedScope[], right: readonly LoadedScope[]): boolean {
@@ -126,6 +155,16 @@ function sameStrings(left: readonly string[], right: readonly string[]): boolean
   return left.length === right.length && left.every((value, index) => value === right[index])
 }
 
+/** Derive the capability view the chip renders. */
+function capViews(policy: Policy, locked: boolean): Record<CapId, CapView> {
+  const caps = evaluateCaps(policy, locked)
+  const views = {} as Record<CapId, CapView>
+  for (const id of CAP_IDS) {
+    views[id] = { value: caps[id].value, canWrite: caps[id].canWrite, why: caps[id].why }
+  }
+  return views
+}
+
 function visibleOf(state: Omit<PolicyProjectionState, 'visible'>): PolicyProjectionView {
   return {
     policy: clonePolicy(state.policy),
@@ -133,6 +172,7 @@ function visibleOf(state: Omit<PolicyProjectionState, 'visible'>): PolicyProject
     lastCommand: state.lastCommand === null ? null : { ...state.lastCommand },
     projectRoot: state.projectRoot,
     loaded: state.loaded.map(entry => entry.path),
+    caps: capViews(state.policy, state.locked),
   }
 }
 
@@ -209,10 +249,38 @@ function stringsOf(value: unknown): string[] | undefined {
   return value as string[]
 }
 
+/** Validate one capability reason from the wire. */
+function reasonOf(value: unknown): CapReason | null | undefined {
+  if (value === null) return null
+  if (!isRecord(value)) return undefined
+  const kind = value['kind']
+  if (kind === 'locked') return { kind: 'locked' }
+  if (kind !== 'parent-off') return undefined
+  const by = value['by']
+  if (typeof by !== 'string' || !(CAP_IDS as readonly string[]).includes(by)) return undefined
+  return { kind: 'parent-off', by: by as CapId }
+}
+
+/** Validate the capability map before it leaves the host. */
+function capViewsOf(value: unknown): Record<CapId, CapView> | undefined {
+  if (!isRecord(value)) return undefined
+  const views = {} as Record<CapId, CapView>
+  for (const id of CAP_IDS) {
+    const entry = value[id]
+    if (!isRecord(entry)) return undefined
+    const why = reasonOf(entry['why'])
+    if (why === undefined || typeof entry['value'] !== 'boolean' || typeof entry['canWrite'] !== 'boolean') {
+      return undefined
+    }
+    views[id] = { value: entry['value'], canWrite: entry['canWrite'], why }
+  }
+  return views
+}
+
 /** Validate cached projection state and rebuild its client view. */
 export function parseProjectionState(value: unknown): PolicyProjectionState {
   if (!isRecord(value)) throw new Error('instructionsPolicy state must be an object')
-  const policy = policyOf(value['policy'])
+  const policy = policyOf(value['policy'], DEFAULT_POLICY)
   if (policy === undefined) throw new Error('instructionsPolicy state has an invalid policy')
   if (typeof value['locked'] !== 'boolean') throw new Error('instructionsPolicy state has an invalid lock')
   const lastCommand = lastCommandOf(value['lastCommand'])
@@ -242,7 +310,7 @@ export function parseProjectionState(value: unknown): PolicyProjectionState {
 /** Validate the wire value before it leaves the host. */
 function parseProjectionView(value: unknown): PolicyProjectionView {
   if (!isRecord(value)) throw new Error('instructionsPolicy view must be an object')
-  const policy = policyOf(value['policy'])
+  const policy = policyOf(value['policy'], DEFAULT_POLICY)
   if (policy === undefined) throw new Error('instructionsPolicy view has an invalid policy')
   if (typeof value['locked'] !== 'boolean') throw new Error('instructionsPolicy view has an invalid lock')
   const lastCommand = lastCommandOf(value['lastCommand'])
@@ -253,7 +321,9 @@ function parseProjectionView(value: unknown): PolicyProjectionView {
   }
   const loaded = stringsOf(value['loaded'])
   if (loaded === undefined) throw new Error('instructionsPolicy view has invalid files')
-  return { policy, locked: value['locked'], lastCommand, projectRoot, loaded }
+  const caps = capViewsOf(value['caps'])
+  if (caps === undefined) throw new Error('instructionsPolicy view has invalid capabilities')
+  return { policy, locked: value['locked'], lastCommand, projectRoot, loaded, caps }
 }
 
 const stateSchema: ProjectionSchemaLike<unknown> = {
@@ -324,7 +394,7 @@ export function applyProjectionEvent(state: PolicyProjectionState, event: Sessio
 
       let policy = state.policy
       let policyChanged = false
-      const snapshot = policyOf(source['policy'])
+      const snapshot = policyOf(source['policy'], state.policy)
       if (snapshot !== undefined && !samePolicy(snapshot, policy)) {
         policy = snapshot
         policyChanged = true
@@ -459,7 +529,7 @@ export function createPolicyProjectionDefinition(options: ProjectionOptions): Pr
       view: state => (state as PolicyProjectionState).visible,
       summary: false,
     },
-    stateVersion: 1,
+    stateVersion: 3,
   }
 }
 
