@@ -33,45 +33,69 @@ const MARKER_RE = /[A-Z][A-Z0-9_]*_MARKER_\d+/g
 /**
  * Final-state expectations after the VERIFY prompt has read `deep/note.txt`.
  * `files` is the exact visible set; `forbidden` markers must not appear in the
- * newest instruction batch.
+ * newest instruction batch. `nested` / `readme` are checked when
+ * defined; a log that predates a switch reports it as undefined and fails the
+ * switch assertion instead of silently passing.
  */
 const SCENARIOS = {
   A: {
-    root: 'default', file: null, global: true,
-    files: ['AGENTS.md', 'CLAUDE.md', 'sub/AGENTS.md', 'sub/deep/AGENTS.md'],
+    root: 'default', file: null, global: true, nested: true, readme: true,
+    files: ['AGENTS.md', 'CLAUDE.md', 'sub/AGENTS.md', 'sub/deep/AGENTS.md', 'sub/deep/README.md'],
     forbidden: [],
   },
   B: {
-    root: 'off', file: null, global: true,
-    files: ['sub/AGENTS.md', 'sub/deep/AGENTS.md'],
+    root: 'off', file: null, global: true, nested: true, readme: true,
+    files: ['sub/AGENTS.md', 'sub/deep/AGENTS.md', 'sub/deep/README.md'],
     forbidden: ['ROOT_MARKER_111', 'CLAUDE_MARKER_555'],
   },
   C: {
-    root: 'custom', file: 'CUSTOM_ROOT.md', global: true,
-    files: ['CUSTOM_ROOT.md', 'sub/AGENTS.md', 'sub/deep/AGENTS.md'],
+    root: 'custom', file: 'CUSTOM_ROOT.md', global: true, nested: true, readme: true,
+    files: ['CUSTOM_ROOT.md', 'sub/AGENTS.md', 'sub/deep/AGENTS.md', 'sub/deep/README.md'],
     forbidden: ['ROOT_MARKER_111', 'CLAUDE_MARKER_555'],
   },
   D: {
-    root: 'default', file: null, global: true,
+    root: 'default', file: null, global: true, nested: false, readme: true,
     files: ['AGENTS.md', 'CLAUDE.md', 'sub/AGENTS.md'],
-    forbidden: ['DEEP_MARKER_333'],
+    forbidden: ['DEEP_MARKER_333', 'DEEP_README_MARKER_889'],
   },
   E: {
-    root: 'default', file: null, global: false,
-    files: ['AGENTS.md', 'CLAUDE.md', 'sub/AGENTS.md', 'sub/deep/AGENTS.md'],
+    root: 'default', file: null, global: false, nested: true, readme: true,
+    files: ['AGENTS.md', 'CLAUDE.md', 'sub/AGENTS.md', 'sub/deep/AGENTS.md', 'sub/deep/README.md'],
     forbidden: ['GLOBAL_MARKER_999'],
   },
   F: {
-    root: 'off', file: null, global: true,
-    files: ['sub/AGENTS.md', 'sub/deep/AGENTS.md'],
+    root: 'off', file: null, global: true, nested: true, readme: true,
+    files: ['sub/AGENTS.md', 'sub/deep/AGENTS.md', 'sub/deep/README.md'],
     forbidden: ['ROOT_MARKER_111', 'CLAUDE_MARKER_555'],
   },
+  // Subdirectory README disabled: the deeper AGENTS entry still appends.
+  J: {
+    root: 'default', file: null, global: true, nested: true, readme: false,
+    files: ['AGENTS.md', 'CLAUDE.md', 'sub/AGENTS.md', 'sub/deep/AGENTS.md'],
+    forbidden: ['DEEP_README_MARKER_889'],
+  },
+  // Known-directory re-check disabled: the manual off/on cycle must not restore
+  // the deeper entries until `deep/note.txt` is touched again.
+  K: {
+    root: 'default', file: null, global: true, nested: true, readme: true,
+    files: ['AGENTS.md', 'CLAUDE.md', 'sub/AGENTS.md', 'sub/deep/AGENTS.md', 'sub/deep/README.md'],
+    forbidden: [],
+  },
+  // Auto-fill on: re-opening the layer restores the deeper entries by itself.
+  L: {
+    root: 'default', file: null, global: true, nested: true, readme: true,
+    files: ['AGENTS.md', 'CLAUDE.md', 'sub/AGENTS.md', 'sub/deep/AGENTS.md', 'sub/deep/README.md'],
+    forbidden: [],
+  },
 }
+
+/** Markers that must never appear: the workspace README is not a candidate. */
+const ALWAYS_FORBIDDEN = ['WORKSPACE_README_MARKER_888']
 
 function usage() {
   console.log(`Usage: node verify-state.mjs [options] [session-file|path-substring]
 
-  --expect A|B|C|D|E|F   assert the final state of one scenario (exit 2 on mismatch)
+  --expect A|B|C|D|E|F|J|K|L   assert the final state of one scenario (exit 2 on mismatch)
   --json                 print one JSON object
   --list                 list recent sessions and their cwd
   --session <file>       read one explicit session log
@@ -333,7 +357,11 @@ function policyOf(value) {
   if (root !== 'default' && root !== 'custom' && root !== 'off') return undefined
   if (file !== null && typeof file !== 'string') return undefined
   if (typeof value.global !== 'boolean') return undefined
-  return { root, file, global: value.global }
+  const nested = value.nested
+  const readme = value.readme
+  if (nested !== undefined && typeof nested !== 'boolean') return undefined
+  if (readme !== undefined && typeof readme !== 'boolean') return undefined
+  return { root, file, global: value.global, nested, readme }
 }
 
 function baselinePolicy(identity, sourcePolicy) {
@@ -445,6 +473,16 @@ function checkExpectation(result, letter) {
       failures.push(`file: expected ${scenario.file}, got ${result.policy.file}`)
     }
     if (result.policy.global !== scenario.global) failures.push(`global: expected ${scenario.global}, got ${result.policy.global}`)
+    for (const name of ['nested', 'readme']) {
+      const expected = scenario[name]
+      if (expected === undefined) continue
+      const actual = result.policy[name]
+      if (actual === undefined) {
+        failures.push(`${name}: expected ${expected}, but the baseline policy has no ${name} switch (plugin before 0.8.0?)`)
+      } else if (actual !== expected) {
+        failures.push(`${name}: expected ${expected}, got ${actual}`)
+      }
+    }
   }
   const actual = new Set(result.visible)
   for (const path of scenario.files) {
@@ -453,7 +491,7 @@ function checkExpectation(result, letter) {
   for (const path of actual) {
     if (!scenario.files.includes(path)) failures.push(`unexpected visible file: ${path}`)
   }
-  for (const marker of scenario.forbidden) {
+  for (const marker of [...scenario.forbidden, ...ALWAYS_FORBIDDEN]) {
     if (result.lastMarkers.includes(marker)) failures.push(`forbidden marker in last batch: ${marker}`)
   }
   return { scenario: letter, pass: failures.length === 0, failures }

@@ -13,47 +13,28 @@
 
 ---
 
-Session-scoped policy for **DeepSeek Harness (DSH)** workspace instructions: choose the root `AGENTS.md`, switch user-global instructions off, switch subdirectory discovery off — without copying a single preset file.
+Session-scoped policy for **DeepSeek Harness (DSH)** workspace instructions: choose the root `AGENTS.md`, switch user-level instructions off, switch subdirectory instructions off — without copying a single preset file.
 
 ## When you need it
 
-DSH hard-codes three instruction behaviours: it reads the **project root**'s `AGENTS.md`/`CLAUDE.md`, it reads the **user-global** `~/.dsh/AGENTS.md` and `~/.agents/AGENTS.md`, and it **appends** a directory's `AGENTS.md` after that directory is read. DSH exposes no per-session switch for any of this, and developers (like me) frequently need full control while working with an AI assistant. The usual workaround is to edit a preset — which means copying the whole `config.plugins` list and drifting on every DSH upgrade. This plugin does two things instead:
+DSH always reads three kinds of instructions: the project root's `AGENTS.md` / `CLAUDE.md`, the user-level `~/.dsh/AGENTS.md` and `~/.agents/AGENTS.md`, and — after a subdirectory file is read — that directory's `AGENTS.md`. There is no per-session switch for any of this, and changing a preset means copying the whole `config.plugins` list, which drifts on every DSH upgrade.
 
-1. **It leaves presets alone**: the shipped instruction loader is replaced wholesale at the Loader's module import seam, so official presets keep upgrading as usual;
-2. **It makes the policy session state**: both `/instructions` and the Web chip change it, and the policy is replayed only from events already declared in the session log, so resume, compaction, and fork never lose it.
+This plugin does two things instead:
+
+1. **It leaves presets alone**: the shipped instruction loader is replaced at the Loader's module import seam, so official presets keep upgrading as usual;
+2. **It makes the policy session state**: `/instructions` and the Web menu can change it, and the policy is replayed from events the session log already declares, so resume, compaction, and fork never lose it.
 
 *Note: "project root" follows the official mechanism — the first directory containing `.git` when walking up from the working directory, or the working directory itself when none is found.*
 
 ## How it works
 
-<details>
-<summary>Expand the mechanism tree</summary>
+The plugin replaces the shipped instruction loader at the Loader's module import seam and adds one host row plus one session projection:
 
-```text
-profile boot
-└─ cordis.patch.yml inserts the host row `instructions-policy`
-   ├─ src/index.ts: wraps loader.internal.import into an accessor + Proxy (only `import` is overridden)
-   │  └─ any preset importing @deepseek-ai/dsh-agent-instructions
-   │     ├─ ① first imports the running shipped module with the original import → reuses the renderer
-   │     │      (so the prompt format always matches the installed DSH)
-   │     └─ ② hands this package's lib/loader.js to the Loader (facade merges host row + preset row config)
-   │        └─ every agent/pre-step (before the next step starts)
-   │           ├─ folds the session log surface.nodes → which instructions the model currently sees
-   │           ├─ replays command/run + command/done → this session's policy
-   │           ├─ discovers files: project root → cwd chain + user-global + already-touched subdirectories
-   │           ├─ renders: shipped renderer first, built-in fallback; reports omitted/truncated as rendered
-   │           └─ injects the agent-instructions message (with changes / policy)
-   │              ├─ compaction changes the surface → baseline is rebuilt on the next step;
-   │              │  nested waits until the matching directory is touched again
-   │              └─ after resume it recovers from the log → nothing is injected twice
-   └─ registers the `instructionsPolicy` session projection
-      └─ the Web chip reads policy/lock/last error/project root/loaded files through useProjection
-         └─ writes go through remote.commands.execute, which returns the handler result directly
-```
+- every preset imports the shipped package as usual but receives this plugin's policy loader, so Standard / PTC / Creator need no changes;
+- each step replays the policy from the session log, folds what the model has already seen, and injects only a changed baseline or new subdirectory instructions;
+- the Web menu reads policy, lock state and loaded files from the projection; writes go through `/instructions`.
 
-Because this uses the import seam every preset passes through, Standard / PTC / Creator and any other preset pick the policy up with no edits. Each step only sends a baseline when its identity changed or a nested addition appeared, so nothing is injected twice.
-
-</details>
+See [DESIGN.md](DESIGN.md) for the trade-offs and internals.
 
 ## Alignment and constraints
 
@@ -82,22 +63,29 @@ An "Instruction policy" button appears to the left of the composer (next to the 
 
 ![Instruction policy menu next to the permission control](docs/chip.png)
 
-### Commands
+### Command line
 
-```text
-/instructions                    show the current policy, project root, and the files actually loaded
-                                 (appended subdirectory files included; budget exclusions listed separately)
-/instructions root default       restore reading the project root
-/instructions root off           skip the project-root layer (cwd and intermediate directories still load)
-/instructions root custom <path> replace the project-root layer with one file
-                                 (a relative path resolves against cwd first, then the project root)
-/instructions global on|off      switch user-global instructions on or off
-/instructions nested on|off      switch subdirectory appends on or off (effective next step)
-```
+Type `/instructions` in the composer; without arguments it shows the current policy, the project root, and the files that are actually loaded.
 
-Subdirectory appends fire only when the `file_path` of a `read`/`write`/`edit` call lands inside the working-directory subtree (same as upstream); `cd` or a directory listing in a shell does not count.
+| Command | Purpose |
+|---|---|
+| `/instructions` | Show the current policy, project root and loaded files |
+| `/instructions root default` | Restore `AGENTS.md` / `CLAUDE.md` from the project root |
+| `/instructions root off` | Skip the project-root layer (working and intermediate directories still load) |
+| `/instructions root custom <path>` | Replace the project-root layer with one file |
+| `/instructions global on\|off` | Switch user-level instructions (`~/.dsh`, `~/.agents`) |
+| `/instructions nested on\|off` | Switch subdirectory instructions |
+| `/instructions readme on\|off` | Whether subdirectory instructions also load that directory's `README.md` |
+| `/instructions nested on backfill` | Turn on subdirectory instructions and back-fill directories already read (one-shot) |
+| `/instructions readme on backfill` | Same, for README only |
 
-The `files:` line of `/instructions show` lists the baseline files the renderer actually carries, plus any nested files already appended in the log. Baseline files dropped by the budget appear under `not loaded (budget):`; with `maxBytes: 0` it prints `budget: disabled` instead.
+The project-root file, custom root file and user-level switch are decided when the task starts and are **locked after the first turn**; subdirectory instructions and README can change at any time and apply next step.
+
+Subdirectory instructions fire only when a file inside a subdirectory is read or edited; `cd` or a directory listing in a shell does not count. README joins only through subdirectory instructions and never enters the project-root chain. Re-opening subdirectory instructions or README does **not** back-fill directories read earlier; they wait for the next read. Add `backfill` to back-fill immediately (next step only).
+
+The Web asks once each time these two switches are turned on, warning that back-filling may add context; "Back-fill" is equivalent to `backfill`, "Skip" to a plain `on`. The command line has no dialog, so it uses `backfill`.
+
+The `files:` line of `/instructions show` lists the files that actually entered the text; baseline files dropped by the budget appear under `not loaded (budget):`. Command results follow the UI language (`locale`); model-visible instruction text stays English.
 
 ## Install
 
@@ -131,7 +119,7 @@ The `files:` line of `/instructions show` lists the baseline files the renderer 
    instructions-policy: redirecting @deepseek-ai/dsh-agent-instructions for N preset row(s)
    ```
 
-3. Open any new task: the "Instruction policy" chip should appear at the left of the composer tool row; or run `/instructions show` to verify the project root and loaded files.
+3. Open any new task: the "Instruction policy" button should appear at the left of the composer tool row; or run `/instructions show` to verify the project root and loaded files.
 
 After upgrading, restart `dsh web`; if the interface does not change, force-reload the browser with Ctrl+F5.
 
@@ -162,7 +150,7 @@ To confirm the plugin is actually taking effect, download the [acceptance fixtur
 
 Sample instruction:
 
-> This session is for testing the `dsh-instructions-policy` plugin and is currently a fresh session. Current settings: [root file on/off/custom], [user-global root file on/off], [subdirectory append on/off]. Please confirm whether the state is correct. (Note: you only need to report the state; you do not need to fully understand how the plugin works.)
+> This session is for testing the `dsh-instructions-policy` plugin and is currently a fresh session. Current settings: [root file on/off/custom], [user-global root file on/off], [subdirectory instructions on/off]. Please confirm whether the state is correct. (Note: you only need to report the state; you do not need to fully understand how the plugin works.)
 
 </details>
 
@@ -180,29 +168,33 @@ Defaults live in [cordis.patch.yml](cordis.patch.yml). To change them, override 
     maxSourceBytes: 1048576
     locale: auto
     projectRootMarkers: ['.git']
-    candidates: ['AGENTS.md', 'CLAUDE.md']
-    localCandidates: ['AGENTS.local.md', 'CLAUDE.local.md']
+    instructionFileCandidates: ['AGENTS.md', 'CLAUDE.md']
+    localInstructionFileCandidates: ['AGENTS.local.md', 'CLAUDE.local.md']
+    readmeInstructionFileCandidates: ['README.md']
     policy:
       root: default
       file: null
       global: true
       nested: true
+      readme: true
 ```
 
 | Field | Default | Meaning |
 |---|---|---|
 | `policy.root` | `default` | `default` reads the project-root candidates; `off` skips that layer; `custom` replaces it with `policy.file` |
-| `policy.file` | `null` | The custom root file. The Web chip's "Custom file" action imports an attachment reference; `/instructions root custom <path>` writes a live path instead |
+| `policy.file` | `null` | The custom root file. The Web menu's "Custom root file" action imports an attachment reference; `/instructions root custom <path>` writes a live path instead |
 | `policy.global` | `true` | Whether `~/.dsh/AGENTS.md` and `~/.agents/AGENTS.md` load (`$DSH_HOME` / `$DSH_AGENTS_HOME` override the roots; the UI shows the variable name) |
 | `policy.nested` | `true` | Whether a touched subdirectory's instructions are appended |
+| `policy.readme` | `true` | Whether subdirectory instructions also carry `readmeInstructionFileCandidates` (follows `nested`) |
 | `locale` | `auto` | Language of `/instructions` results: `auto` follows the language chosen in DSH, then the system language; `zh` / `en` pin it; an untranslated language falls back to English |
 | `maxBytes` | `65536` | Byte budget for an instruction message. The shipped renderer applies it per chain (user-global / project), so a merged frame can reach 2×; the built-in fallback applies it to the whole message. `0` disables instruction loading |
 | `maxSourceBytes` | `1048576` | Per-file read cap; a larger file counts as absent |
 | `projectRootMarkers` | `['.git']` | Directory entries that identify the project root while walking up |
-| `candidates` | `['AGENTS.md', 'CLAUDE.md']` | Base candidates read in every directory |
-| `localCandidates` | `['AGENTS.local.md', 'CLAUDE.local.md']` | Local overlays read after the base candidates |
+| `instructionFileCandidates` | `['AGENTS.md', 'CLAUDE.md']` | Base candidates read in every directory |
+| `localInstructionFileCandidates` | `['AGENTS.local.md', 'CLAUDE.local.md']` | Local overlays read after the base candidates |
+| `readmeInstructionFileCandidates` | `['README.md']` | Candidates used by subdirectory instructions only (never the baseline) |
 
-`maxSourceBytes`, `projectRootMarkers`, `candidates`, and `localCandidates` are advanced fields that rarely need changing.
+`maxSourceBytes`, `projectRootMarkers`, `instructionFileCandidates`, `localInstructionFileCandidates`, and `readmeInstructionFileCandidates` are advanced fields that rarely need changing. Candidate names must be plain same-directory file names; an unusable name fails at startup.
 
 </details>
 

@@ -7,7 +7,7 @@
 ![DSH](https://img.shields.io/badge/DSH-%3E%3D0.2.1%20%3C1.0.0-blue.svg)
 [![npm version](https://img.shields.io/npm/v/dsh-instructions-policy.svg)](https://www.npmjs.com/package/dsh-instructions-policy)
 
-给 DeepSeek Harness（DSH）的工作区指令加一层**会话级策略**：根文件可换、用户级可关、子目录追加可关，且不复制任何预设文件。
+给 DeepSeek Harness（DSH）的工作区指令加一层**会话级策略**：根文件可换、用户级可关、子目录指令可关，且不复制任何预设文件。
 
 **简体中文** · [English](README.en.md)
 
@@ -17,42 +17,24 @@
 
 ## 什么时候需要它
 
-DSH 默认指令策略写死了三件事：读**项目根**的 `AGENTS.md`/`CLAUDE.md`、读**用户级** `~/.dsh/AGENTS.md` 、 `~/.agents/AGENTS.md`，以及读取子目录文件后**追加**该目录的 `AGENTS.md`。 DSH 没有提供按会话切换这些行为的入口，部分开发者（比如我）在使用AI辅助开发的时候经常会需要完全控制这套行为。在原有的机制下通常需要修改预设，但是改预设又意味着复制整份 `config.plugins`，DSH一升级就漂移。本插件因此做两件事：
+DSH 默认会读三类指令：项目根的 `AGENTS.md` / `CLAUDE.md`、用户级的 `~/.dsh/AGENTS.md` 与 `~/.agents/AGENTS.md`，以及读取子目录文件后追加该目录的 `AGENTS.md`。这些行为没有按会话切换的入口，想调整通常要改预设，而改预设意味着复制整份 `config.plugins`，DSH 一升级就会漂移。
 
-1. **不碰预设**：在 Loader 的模块导入缝上把官方指令加载器整体替换成策略版，官方预设照常升级；
-2. **把策略变成会话状态**：`/instructions` 命令与 Web chip 都能改，策略只从会话日志里已声明的事件回放，因此 resume、compaction、fork 都不会丢。
+本插件因此做两件事：
 
-*注："项目根"语义遵循官方机制：从工作目录向上找到的第一个含 `.git` 的目录，找不到就用工作目录本身。*
+1. **不碰预设**：在 Loader 的模块导入缝上把官方指令加载器替换成策略版，官方预设照常升级；
+2. **把策略变成会话状态**：`/instructions` 命令与 Web 菜单都能改，策略只从会话日志里已声明的事件回放，因此 resume、compaction、fork 都不会丢。
 
-## 实现机制
+*注：“项目根”语义遵循官方机制：从工作目录向上找到的第一个含 `.git` 的目录，找不到就用工作目录本身。*
 
-<details>
-<summary>点击展开机制树</summary>
+## 实现方式
 
-```text
-profile 启动
-└─ cordis.patch.yml 插入 host 行 `instructions-policy`
-   ├─ src/index.ts：把 loader.internal.import 包成访问器 + Proxy（只覆写 import）
-   │  └─ 任何预设 import @deepseek-ai/dsh-agent-instructions
-   │     ├─ ① 先用原始 import 拿到运行版本的官方模块 → 复用 renderer
-   │     │      （保证提示词格式永远与已安装的 DSH 一致）
-   │     └─ ② 把本包的 lib/loader.js 交给 Loader（facade 合并 host 行 + 预设行 config）
-   │        └─ 每个 agent/pre-step（下一步进入前）
-   │           ├─ 折叠会话日志 surface.nodes → 模型此刻真正看到哪些指令
-   │           ├─ 回放 command/run + command/done → 当前会话策略
-   │           ├─ 发现文件：项目根 → cwd 链 + 用户级 + 已触碰的子目录
-   │           ├─ 渲染：官方 renderer 优先、内置回退；按预算如实记录 omitted/truncated
-   │           └─ 注入 agent-instructions 消息（带 changes / policy）
-   │              ├─ compaction 改变 surface → baseline 下一步重建；nested 等对应目录再次触碰
-   │              └─ resume 后从日志恢复 → 不重复注入
-   └─ 注册 `instructionsPolicy` session projection
-      └─ Web chip 通过 useProjection 读策略/锁定/最近错误/项目根/已加载文件
-         └─ 命令写入走 remote.commands.execute，直接拿 handler 结果
-```
+插件在 Loader 的模块导入缝上替换官方指令加载器，再挂一行 host 配置和一份会话投影：
 
-因为用的是每个预设都会经过的导入缝，Standard / PTC / Creator 等预设无需改动就都会走这套策略；每一步只在 baseline identity 变化或出现 nested 增量时补发，不会重复注入。
+- 每个预设照常导入官方包，实际拿到的是本包的策略加载器，因此 Standard / PTC / Creator 等预设无需改动；
+- 每一步由会话日志回放策略、折叠模型已经看到的指令，只在 baseline 变化或出现新的子目录指令时补发；
+- Web 菜单通过投影读取策略、锁定和已加载文件，写入统一走 `/instructions`。
 
-</details> 
+具体取舍与实现细节见 [DESIGN.md](DESIGN.md)。
 
 ## 对齐与约束
 
@@ -81,22 +63,29 @@ profile 启动
 
 ![权限控制按钮旁的指令策略菜单](docs/chip.png)
 
-### 命令
+### 命令行
 
-```text
-/instructions                    显示当前策略、项目根、实际加载的文件（含已追加的子目录文件；预算排除项单独列出）
-/instructions root default       恢复读取项目根
-/instructions root off           跳过项目根这一层（cwd 及中间目录照读）
-/instructions root custom <path> 用指定文件替代项目根这一层（相对路径先按 cwd、再按项目根解析）
-/instructions global on|off      开关用户级指令
-/instructions nested on|off      开关子目录追加（下一步生效）
-```
+在输入框输入 `/instructions`，不带参数时显示当前策略、项目根和实际加载的文件。
 
-子目录追加只在 `read`/`write`/`edit` 的 `file_path` 落到工作目录子树时触发（与官方一致）；shell 里的 `cd` 或列目录不会触发。
+| 命令 | 作用 |
+|---|---|
+| `/instructions` | 查看当前策略、项目根与已加载的文件 |
+| `/instructions root default` | 项目根这一层恢复读取 `AGENTS.md` / `CLAUDE.md` |
+| `/instructions root off` | 跳过项目根这一层（当前目录和中间目录照常读取） |
+| `/instructions root custom <path>` | 用一个指定文件替代项目根这一层 |
+| `/instructions global on\|off` | 开关用户级指令（`~/.dsh`、`~/.agents`） |
+| `/instructions nested on\|off` | 开关子目录指令 |
+| `/instructions readme on\|off` | 子目录指令是否同时加载该目录的 `README.md` |
+| `/instructions nested on backfill` | 打开子目录指令，并补全之前读过的目录（一次性） |
+| `/instructions readme on backfill` | 同上，只针对 README |
 
-`/instructions show` 的 `files:` 是 renderer 实际带入文本的 baseline 文件，加上当前日志里已经追加的 nested 文件；被预算排除的 baseline 文件会出现在 `not loaded (budget):`，`maxBytes: 0` 时则显示 `budget: disabled`。
+项目根、自定义根文件和用户级开关是任务开始时的设定，**首个回合后锁定**；子目录指令与 README 可以随时切换，下一步生效。
 
-命令结果跟随界面语言：默认 `locale: auto` 先看 DSH 里选过的语言（设置 → 通用 → Language），没选过就用操作系统语言；也可以固定成 `zh`/`en`，插件未翻译的语言回退英文。有两处**刻意保持英文**：模型看到的指令文本（`<system-reminder>` 帧，与官方 renderer 一致），以及命令菜单里的描述与输入提示（与 DSH 自带命令一致）。
+**子目录指令**只在读取或编辑子目录里的文件时触发；在 shell 里 `cd` 或列目录不会触发。README 只随子目录指令加载，不会进入项目根那条链。重新打开子目录指令或 README 时默认**不补全**之前读过的目录，等下一次读取再说；需要立即补全时在命令后加 `backfill`，只影响下一步。
+
+Web 端每次重新打开这两项都会询问一次，并提示补全可能增加上下文开销；选「补全」等价于 `backfill`，选「跳过」等价于普通 `on`。命令行没有弹窗，用 `backfill` 表达同一决定。
+
+`/instructions show` 的 `files:` 列出实际进入文本的文件；被预算排除的 baseline 文件单独列在 `not loaded (budget):`。命令结果跟随界面语言（`locale` 设置），模型看到的指令文本始终是英文。
 
 ## 安装
 
@@ -130,7 +119,7 @@ profile 启动
    instructions-policy: redirecting @deepseek-ai/dsh-agent-instructions for N preset row(s)
    ```
 
-3. 打开任意新任务，输入框工具行左侧应出现「指令策略」chip；或执行 `/instructions show` 核对项目根与已加载文件。
+3. 打开任意新任务，输入框工具行左侧应出现「指令策略」按钮；或执行 `/instructions show` 核对项目根与已加载文件。
 
 升级后重启 `dsh web`；如果界面没有变化，再 Ctrl+F5 强制刷新。
 
@@ -157,11 +146,11 @@ dsh plugin --profile web remove dsh-instructions-policy
 
 1. 解压到一个独立目录。（父目录里不含有任意如 `.git`、`AGENTS.md` 等干扰测试的文件）
 2. DSH 新建工作区选解压出来的 `/instructions-fixture` 下的 `/sub` 目录。
-3. 参考下面给出的样本给**该工作区的AI会话**发送指令，或者按包内 `VERIFY.md` 执行 A–F 场景。（**建议思考强度设置为Low/High，以免造成不必要的开销**）
+3. 参考下面给出的样本给**该工作区的 AI 会话**发送指令，或者按包内 `VERIFY.md` 执行 A–F、J、K、L 场景。（**建议思考强度设置为 Low/High，以免造成不必要的开销**）
 
 参考指令：
 
-> 本会话用于测试 `dsh-instructions-policy` 插件，目前为初始会话。当前设置为[开启/关闭根文件/自定义根文件]，[开启/关闭]用户级根文件，[开启/关闭]子目录追加。你确认下状态对不对。（注意！你只需要汇报状况，不需要完全理解插件原理）
+> 本会话用于测试 `dsh-instructions-policy` 插件，目前为初始会话。当前设置为[开启/关闭根文件/自定义根文件]，[开启/关闭]用户级根文件，[开启/关闭]子目录指令。你确认下状态对不对。（注意！你只需要汇报状况，不需要完全理解插件原理）
 
 </details>
 
@@ -179,29 +168,33 @@ dsh plugin --profile web remove dsh-instructions-policy
     maxSourceBytes: 1048576
     locale: auto
     projectRootMarkers: ['.git']
-    candidates: ['AGENTS.md', 'CLAUDE.md']
-    localCandidates: ['AGENTS.local.md', 'CLAUDE.local.md']
+    instructionFileCandidates: ['AGENTS.md', 'CLAUDE.md']
+    localInstructionFileCandidates: ['AGENTS.local.md', 'CLAUDE.local.md']
+    readmeInstructionFileCandidates: ['README.md']
     policy:
       root: default
       file: null
       global: true
       nested: true
+      readme: true
 ```
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `policy.root` | `default` | `default` 读项目根候选；`off` 跳过这一层；`custom` 用 `policy.file` 替代这一层 |
-| `policy.file` | `null` | 自定义根文件；Web chip 的「自定义文件」导入附件时写入附件引用，也可用 `/instructions root custom <path>` 填路径 |
+| `policy.file` | `null` | 自定义根文件；Web 菜单的「自定义根文件」导入附件时写入附件引用，也可用 `/instructions root custom <path>` 填路径 |
 | `policy.global` | `true` | 是否读 `~/.dsh/AGENTS.md` 与 `~/.agents/AGENTS.md`（`$DSH_HOME` / `$DSH_AGENTS_HOME` 可覆盖，界面显示为对应变量名） |
-| `policy.nested` | `true` | 是否在读取子目录文件后追加该目录的指令 |
+| `policy.nested` | `true` | 子目录指令总开关 |
+| `policy.readme` | `true` | 子目录指令开启时，是否同时加载 `readmeInstructionFileCandidates` |
 | `locale` | `auto` | `/instructions` 结果的输出语言：`auto` 先跟随 DSH 里选过的语言、再跟随系统语言；`zh`/`en` 固定；未翻译的语言回退英文 |
 | `maxBytes` | `65536` | 指令消息的字节预算；官方 renderer 按 user-global / project 两条链各算一份（合并帧最多 2×），内置回退按整条消息算；`0` 关闭指令加载 |
 | `maxSourceBytes` | `1048576` | 单个指令文件的读取上限，超限视为不存在 |
 | `projectRootMarkers` | `['.git']` | 向上查找项目根时匹配的目录项 |
-| `candidates` | `['AGENTS.md', 'CLAUDE.md']` | 每个目录先读的基础候选 |
-| `localCandidates` | `['AGENTS.local.md', 'CLAUDE.local.md']` | 基础候选之后读的本地覆盖 |
+| `instructionFileCandidates` | `['AGENTS.md', 'CLAUDE.md']` | 每个目录先读的基础候选 |
+| `localInstructionFileCandidates` | `['AGENTS.local.md', 'CLAUDE.local.md']` | 基础候选之后读的本地覆盖 |
+| `readmeInstructionFileCandidates` | `['README.md']` | 仅参与子目录指令的候选（不参与 baseline） |
 
-`maxSourceBytes`、`projectRootMarkers`、`candidates`、`localCandidates` 是高级字段，通常不需要改。
+`maxSourceBytes`、`projectRootMarkers`、`instructionFileCandidates`、`localInstructionFileCandidates`、`readmeInstructionFileCandidates` 是高级字段，通常不需要改。候选名必须是同目录的普通文件名（不能含路径分隔符），非法值会在启动时直接报错。
 
 </details>
 

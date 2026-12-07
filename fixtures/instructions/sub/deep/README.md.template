@@ -1,0 +1,6 @@
+# 深层目录 README
+
+DEEP_README_MARKER_889：这条来自 `sub/deep/README.md`。
+
+读取 `deep/note.txt` 后，子目录追加会把本目录的 README 一并带进来（`policy.readme` 默认开）；
+关掉 README 追加或子目录追加时，这条不应出现。

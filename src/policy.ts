@@ -9,52 +9,14 @@
  * @module dsh-instructions-policy/policy
  */
 
+import { applyInstructionsArgs } from './commands.ts'
 import type { Policy } from './config.ts'
-import { encodeAttachmentFile, parseAttachArgs } from './toolkit.ts'
 import type { SessionEvent } from './types.ts'
 
-/** Command name owned by this plugin. */
-export const INSTRUCTIONS_COMMAND = 'instructions'
+export { INSTRUCTIONS_COMMAND, applyInstructionsArgs } from './commands.ts'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-/**
- * Apply one `/instructions` argument string to a policy.
- * @param policy - policy before this invocation.
- * @param args - raw input after the command name.
- * @returns the next policy, or undefined when the line changes nothing.
- */
-export function applyInstructionsArgs(policy: Policy, args: string | undefined): Policy | undefined {
-  const input = (args ?? '').trim()
-  if (input.length === 0) return undefined
-  const [verb = '', ...rest] = input.split(/\s+/)
-  const value = rest.join(' ')
-  if (verb === 'show') return undefined
-  if (verb === 'nested') {
-    if (value !== 'on' && value !== 'off') return undefined
-    return { ...policy, nested: value === 'on' }
-  }
-  if (verb === 'global') {
-    if (value !== 'on' && value !== 'off') return undefined
-    return { ...policy, global: value === 'on' }
-  }
-  if (verb === 'root') {
-    if (value.startsWith('attach ')) {
-      const ref = parseAttachArgs(value.slice('attach '.length))
-      if (ref === undefined) return undefined
-      return { ...policy, root: 'custom', file: encodeAttachmentFile(ref) }
-    }
-    if (value === 'default') return { ...policy, root: 'default', file: null }
-    if (value === 'off') return { ...policy, root: 'off', file: null }
-    if (value.startsWith('custom ')) {
-      const file = value.slice('custom '.length).trim()
-      if (file.length === 0) return undefined
-      return { ...policy, root: 'custom', file }
-    }
-  }
-  return undefined
 }
 
 /**
@@ -70,7 +32,7 @@ export function replayPolicy(events: readonly SessionEvent[], base: Policy): Pol
     if (event.type === 'command/run') {
       const data = isRecord(event.data) ? event.data : undefined
       if (data !== undefined
-        && data['name'] === INSTRUCTIONS_COMMAND
+        && data['name'] === 'instructions'
         && typeof data['commandId'] === 'string') {
         pending.set(data['commandId'], typeof data['args'] === 'string' ? data['args'] : undefined)
       }

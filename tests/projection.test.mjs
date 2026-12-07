@@ -29,7 +29,13 @@ test('initial state takes the host row policy defaults', () => {
     hostConfig: { policy: { root: 'off', file: null, global: false, nested: false } },
   })
   const view = viewOf(def, stateOf(def))
-  assert.deepEqual(view.policy, { root: 'off', file: null, global: false, nested: false })
+  assert.deepEqual(view.policy, {
+    root: 'off',
+    file: null,
+    global: false,
+    nested: false,
+    readme: true,
+  })
   assert.equal(view.locked, false)
   assert.equal(view.lastCommand, null)
   assert.equal(view.projectRoot, undefined)
@@ -87,6 +93,42 @@ test('turn and step starts lock the policy projection', () => {
   const locked = state
   state = def.apply(state, event(2, 'step/start', {}))
   assert.equal(state, locked)
+})
+
+test('the view carries host-derived capability state', () => {
+  const def = definition({ hostConfig: { policy: { nested: false } } })
+  const view = viewOf(def, stateOf(def))
+  assert.deepEqual(view.caps.readme, {
+    value: true,
+    canWrite: false,
+    why: { kind: 'parent-off', by: 'nested' },
+  })
+  assert.equal(view.caps.nested.canWrite, true)
+})
+
+test('capabilities lock after the first turn and session switches stay writable', () => {
+  const def = definition()
+  let state = stateOf(def)
+  state = def.apply(state, event(1, 'turn/start', {}))
+  const view = viewOf(def, state)
+  assert.equal(view.caps.root.canWrite, false)
+  assert.deepEqual(view.caps.root.why, { kind: 'locked' })
+  assert.equal(view.caps.readme.canWrite, true)
+})
+
+test('a message recorded before the switches existed keeps the current values', () => {
+  const def = definition()
+  let state = stateOf(def)
+  state = def.apply(state, event(1, 'user/message', {
+    source: {
+      kind: 'agent-instructions',
+      policy: { root: 'off', file: null, global: false, nested: true },
+      changes: [],
+    },
+  }))
+  const view = viewOf(def, state)
+  assert.equal(view.policy.root, 'off')
+  assert.equal(view.policy.readme, true)
 })
 
 test('instruction messages fold the visible file set and project root', () => {

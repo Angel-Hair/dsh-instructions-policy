@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Instruction policy",
-    "description": "Session-scoped control over workspace instructions: swap the project-root AGENTS.md and toggle user-global and subdirectory discovery."
+    "description": "Session-scoped control over workspace instructions: choose the project-root AGENTS.md, toggle user-level instructions, and toggle subdirectory instructions (including README)."
   }
 }

@@ -198,19 +198,40 @@ test('the chip reads policy, lock state, and loaded files from the projection', 
   assert.match(rows.get('custom').props.className, /is-child/)
 })
 
-test('a custom root disables the project-root row and keeps nested switchable', () => {
+test('a custom root keeps both root rows writable as mode switches', () => {
   const client = mountClient()
   const { rows } = menuRows(client.render({
-    policy: { root: 'custom', file: 'CUSTOM_ROOT.md', global: true, nested: true },
+    policy: { root: 'custom', file: 'CUSTOM_ROOT.md', global: true, nested: true, readme: true },
     locked: false,
     lastCommand: null,
     projectRoot: 'C:/proj',
     loaded: ['attachment/CUSTOM_ROOT.md'],
   }), client.primitives)
-  assert.equal(rows.get('root').props.disabled, true)
+  // Without an exclusion edge, the project-root row is a one-click way back to
+  // the default layer instead of a dead command line path.
+  assert.equal(rows.get('root').props.disabled, false)
   assert.equal(rows.get('custom').props.disabled, false)
   assert.equal(rows.get('nested').props.disabled, false)
   assert.match(rows.get('custom').props.className, /is-child/)
+})
+
+test('the project-root row returns from a custom file to the default layer', async () => {
+  const harness = createInteractiveHarness({
+    projection: {
+      policy: { root: 'custom', file: 'CUSTOM_ROOT.md', global: true, nested: true, readme: true },
+      locked: false,
+      lastCommand: null,
+      projectRoot: 'C:/proj',
+      loaded: [],
+    },
+  })
+  await harness.start()
+  await harness.open()
+  harness.rows().get('root').props.onClick()
+  await harness.flush()
+  assert.deepEqual(harness.commands, ['/instructions root default'])
+  assert.match(harness.rows().get('root').props['aria-label'], /onLabel/)
+  harness.destroy()
 })
 
 test('an initial session shows the staged state instead of resolving forever', () => {
@@ -230,6 +251,119 @@ test('an initial session shows the staged state instead of resolving forever', (
   assert.equal(status.length, 1)
   assert.match(status[0].props.className, /is-staged/)
   assert.match(JSON.stringify(status[0].props.children), /statusStaged/)
+})
+
+test('the README row is a child of subdirectory append', async () => {
+  const harness = createInteractiveHarness()
+  await harness.start()
+  await harness.open()
+  const rows = harness.rows()
+  assert.match(rows.get('readme').props.className, /is-child/)
+  assert.equal(rows.has('recheck'), false)
+
+  rows.get('readme').props.onClick()
+  await harness.flush()
+  assert.deepEqual(harness.commands, ['/instructions readme off'])
+  assert.match(harness.rows().get('readme').props['aria-label'], /offLabel/)
+  harness.destroy()
+})
+
+test('the README sub-switch is disabled while subdirectory append is off', () => {
+  const client = mountClient()
+  const { rows } = menuRows(client.render({
+    policy: { root: 'default', file: null, global: true, nested: false, readme: true },
+    locked: false,
+    lastCommand: null,
+    projectRoot: 'C:/proj',
+    loaded: [],
+  }), client.primitives)
+  assert.equal(rows.get('nested').props.disabled, false)
+  assert.equal(rows.get('readme').props.disabled, true)
+  assert.match(JSON.stringify(rows.get('readme').props), /reasonParentOff/)
+})
+
+test('the chip renders host-derived writability instead of re-deriving it', () => {
+  const client = mountClient()
+  const { rows } = menuRows(client.render({
+    policy: { root: 'default', file: null, global: true, nested: true, readme: true },
+    locked: false,
+    lastCommand: null,
+    projectRoot: 'C:/proj',
+    loaded: [],
+    caps: {
+      root: { value: true, canWrite: false, why: { kind: 'locked' } },
+      custom: { value: false, canWrite: false, why: { kind: 'locked' } },
+      global: { value: true, canWrite: true, why: null },
+      nested: { value: true, canWrite: true, why: null },
+      readme: { value: true, canWrite: false, why: { kind: 'parent-off', by: 'nested' } },
+    },
+  }), client.primitives)
+  assert.equal(rows.get('root').props.disabled, true)
+  assert.equal(rows.get('global').props.disabled, false)
+  assert.equal(rows.get('readme').props.disabled, true)
+})
+
+function confirmPanelOf(menu) {
+  const [panel] = collectByClass(menu.props.children, 'dsp-confirm')
+  return panel
+}
+
+test('turning subdirectory append on asks about back-filling when auto-fill is off', async () => {
+  const harness = createInteractiveHarness({
+    projection: {
+      policy: { root: 'default', file: null, global: true, nested: false, readme: true },
+      locked: false,
+      lastCommand: null,
+      projectRoot: 'C:/proj',
+      loaded: [],
+    },
+  })
+  await harness.start()
+  await harness.open()
+  harness.rows().get('nested').props.onClick()
+  await harness.flush()
+
+  assert.deepEqual(harness.commands, [])
+  const panel = confirmPanelOf(harness.menu())
+  assert.ok(panel, 'the back-fill prompt was not rendered')
+  const buttons = collectButtons(panel)
+  const yes = buttons.find(button => button.props.children === 'backfillYes')
+  assert.ok(yes, 'no confirm button')
+  yes.props.onClick()
+  await harness.flush()
+
+  assert.deepEqual(harness.commands, ['/instructions nested on backfill'])
+  assert.equal(confirmPanelOf(harness.menu()), undefined)
+  assert.match(harness.rows().get('nested').props['aria-label'], /onLabel/)
+  assert.equal(harness.menu().props.open, true)
+  harness.destroy()
+})
+
+test('declining the back-fill prompt still turns the switch on', async () => {
+  const harness = createInteractiveHarness({
+    projection: {
+      policy: { root: 'default', file: null, global: true, nested: false, readme: true },
+      locked: false,
+      lastCommand: null,
+      projectRoot: 'C:/proj',
+      loaded: [],
+    },
+  })
+  await harness.start()
+  await harness.open()
+  harness.rows().get('nested').props.onClick()
+  await harness.flush()
+
+  const panel = confirmPanelOf(harness.menu())
+  const no = collectButtons(panel).find(button => button.props.children === 'backfillNo')
+  assert.ok(no, 'no decline button')
+  no.props.onClick()
+  await harness.flush()
+
+  assert.deepEqual(harness.commands, ['/instructions nested on'])
+  assert.equal(confirmPanelOf(harness.menu()), undefined)
+  assert.match(harness.rows().get('nested').props['aria-label'], /onLabel/)
+  harness.destroy()
 })
 
 test('the client keeps the official Menu Tab contract', () => {
@@ -285,7 +419,7 @@ function findMenu(element, primitives) {
 
 function defaultProjection() {
   return {
-    policy: { root: 'default', file: null, global: true, nested: true },
+    policy: { root: 'default', file: null, global: true, nested: true, readme: true },
     locked: false,
     lastCommand: null,
     projectRoot: 'C:/proj',
@@ -421,8 +555,9 @@ function createInteractiveHarness(options = {}) {
       policy.file = null
     } else if (text === '/instructions global on' || text === '/instructions global off') {
       policy.global = text.endsWith(' on')
-    } else if (text === '/instructions nested on' || text === '/instructions nested off') {
-      policy.nested = text.endsWith(' on')
+    } else if (/^\/instructions (nested|readme) (on|off)(?: (backfill))?$/.test(text)) {
+      const parts = text.split(' ')
+      policy[parts[1]] = parts[2] === 'on'
     }
     commandSeq += 1
     projection = {

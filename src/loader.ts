@@ -4,22 +4,27 @@
  * Replaces `@deepseek-ai/dsh-agent-instructions` inside one agent preset and
  * adds a policy layer: the project-root scope can be replaced by one configured
  * file, the user-global chain can be switched off, and subdirectory discovery
- * can be switched off. Everything else — the `<system-reminder>` framing,
- * per-chain byte budgets, change notification labels — stays identical to the
- * shipped plugin.
+ * (with optional README appending) can be switched off. Everything else — the
+ * `<system-reminder>` framing, per-chain byte budgets, change notification
+ * labels — stays identical to the shipped plugin.
  *
  * Every step reconciles against the durable session log rather than against
- * private bookkeeping: what the model can see is what the log says it saw. That
- * keeps resume, compaction, and a policy change on one code path.
+ * private bookkeeping: what the model can see is what the log says it saw. The
+ * policy switches are derived from the capability table, so this module never
+ * branches on an individual switch.
  *
  * @module dsh-instructions-policy
  */
 
+import { evaluateCaps, type CapState, type CapStates } from './caps.ts'
+import { parseInstructionsArgs } from './commands.ts'
 import { resolveConfig, type Policy, type RawConfig, type ResolvedConfig } from './config.ts'
 import { discoverBaseline, discoverScope, findProjectRoot, projectDisplayPath } from './discovery.ts'
 import { messagesFor, resolveCommandLocale, type Messages } from './i18n.ts'
+import { planNested, movedDirs, type NestedPlan } from './plan.ts'
+import { reconcileNested } from './reconcile.ts'
 import { replayPolicy } from './policy.ts'
-import { renderBaseline, renderNested, renderRemovals, type NestedChange, type OfficialLoader } from './render.ts'
+import { renderBaseline, renderNested, renderRemovals, type OfficialLoader } from './render.ts'
 import {
   createSessionState,
   scanVisibleInstructions,
@@ -29,13 +34,12 @@ import {
 } from './state.ts'
 import {
   createInstructionMessage,
-  descendantDirsBetween,
   displayFileValue,
   encodeAttachmentFile,
   filePathArgument,
-  parseAttachArgs,
+  type AttachmentRef,
+  type InstructionFile,
 } from './toolkit.ts'
-import type { InstructionFile } from './toolkit.ts'
 import type {
   Agent,
   AttachmentStoreLike,
@@ -69,7 +73,13 @@ interface InstructionChangeRecord {
 
 /** Model-facing policy snapshot carried by every instruction message. */
 function policyRecord(policy: Policy): Record<string, unknown> {
-  return { root: policy.root, file: policy.file, global: policy.global, nested: policy.nested }
+  return {
+    root: policy.root,
+    file: policy.file,
+    global: policy.global,
+    nested: policy.nested,
+    readme: policy.readme,
+  }
 }
 
 /** Durable source shared by every instruction message. */
@@ -91,8 +101,8 @@ function baselineIdentity(options: {
   return JSON.stringify({
     cwd: projectDisplayPath(options.projectRoot, options.cwd),
     projectRootMarkers: options.config.projectRootMarkers,
-    candidates: options.config.candidates,
-    localCandidates: options.config.localCandidates,
+    instructionFileCandidates: options.config.instructionFileCandidates,
+    localInstructionFileCandidates: options.config.localInstructionFileCandidates,
     policy: {
       root: options.policy.root,
       file: options.policy.file,
@@ -101,11 +111,6 @@ function baselineIdentity(options: {
     maxBytes: options.config.maxBytes,
     maxSourceBytes: options.config.maxSourceBytes,
   })
-}
-
-function directoryOfDisplayPath(displayPath: string): string {
-  const slash = displayPath.lastIndexOf('/')
-  return slash === -1 ? '.' : displayPath.slice(0, slash)
 }
 
 function withCustomNotice(
@@ -123,27 +128,15 @@ function withCustomNotice(
   return text === undefined ? notice : `${text}\n\n${notice}`
 }
 
-/** Read the session policy, replaying the command log only when it grew. */
+/** Read the session policy and lock state, replaying the command log only when it grew. */
 function currentPolicy(session: Session, state: SessionState, config: ResolvedConfig): Policy {
   const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
   if (state.policy === undefined || events.length !== state.policySeq) {
     state.policySeq = events.length
     state.policy = replayPolicy(events, config.policy)
+    state.locked = events.some(event => event.type === 'turn/start' || event.type === 'step/start')
   }
   return state.policy
-}
-
-/** Record the directories crossed since the last step, then forget the touches. */
-function absorbTouchedDirs(state: SessionState, cwd: string): Set<string> {
-  const dirs = new Set<string>()
-  for (const touched of state.touched) {
-    for (const dir of descendantDirsBetween(cwd, touched)) {
-      dirs.add(dir)
-      state.knownDirs.add(dir)
-    }
-  }
-  state.touched.clear()
-  return dirs
 }
 
 /** Compose the messages a step should enter with. */
@@ -155,18 +148,24 @@ async function compose(
   signal: AbortSignal,
   official?: OfficialLoader,
 ): Promise<UserMessage[]> {
-  if (config.maxBytes <= 0) return []
-  const workingDirectory = ctx.get('workingDirectory')
-  if (workingDirectory === undefined) return []
-  const fileSystem = ctx.get('fs')
   const session = agent.session
   let state = states.get(session)
   if (state === undefined) {
     state = createSessionState()
     states.set(session, state)
   }
+  // A one-shot back-fill belongs to the next compose only. Consume it before
+  // any early return so a disabled budget or a missing service cannot leave it
+  // armed for a later step.
+  const backfill = state.pendingBackfill === true
+  state.pendingBackfill = undefined
+  if (config.maxBytes <= 0) return []
+  const workingDirectory = ctx.get('workingDirectory')
+  if (workingDirectory === undefined) return []
+  const fileSystem = ctx.get('fs')
   const policy = currentPolicy(session, state, config)
   const visible = syncVisibleInstructions(session, state)
+  const caps = evaluateCaps(policy, state.locked)
   const effective = { ...config, policy }
 
   const cwd = await workingDirectory.ensure(agent, signal)
@@ -183,28 +182,23 @@ async function compose(
     }
   }
 
-  if (policy.nested) {
-    // Only a nested toggle re-checks directories the current step did not touch.
-    // Budget drops and compaction restore follow the shipped loader: they wait
-    // for the directory to be touched again.
-    const reenabled = state.nestedActive === false
-    messages.push(...await composeNested(
-      effective, policy, state, visible, cwd, projectRoot, fileSystem, signal, reenabled,
-    ))
-    state.nestedActive = true
-  } else {
-    absorbTouchedDirs(state, cwd)
-    const removals = [...visible.loaded.keys()].filter(scope => !visible.baselineScopes.has(scope))
-    const rendered = renderRemovals(removals, config.maxBytes)
-    if (rendered !== undefined) {
-      messages.push(createInstructionMessage(rendered.text, {
-        ...sourceRecord(policy, projectRoot),
-        changes: rendered.removed.map(path => ({ action: 'remove', scope: path, path })),
-      }))
-    }
-    state.nestedActive = false
-  }
+  // Touched directories are recorded even while subdirectory discovery is off:
+  // the re-check switch decides whether they are probed as soon as a switch
+  // re-opens, and losing them would make that impossible.
+  const touched = [...state.touched]
+  state.touched.clear()
+  const moved = movedDirs(cwd, touched)
+  for (const dir of moved) state.knownDirs.add(dir)
 
+  const plan = planNested({
+    config,
+    caps,
+    moved,
+    knownDirs: state.knownDirs,
+    backfill,
+    maxBytes: config.maxBytes,
+  })
+  messages.push(...await composeNested(effective, policy, plan, visible, projectRoot, fileSystem, signal))
   return messages
 }
 
@@ -267,39 +261,41 @@ function buildBaselineMessage(
   })
 }
 
-/** Compose nested additions, replacements, and removals for the directories in scope. */
+/** Model-facing directory of one absolute directory, with `.` for the project root. */
+function nestedDisplayDirectory(projectRoot: string, absoluteDir: string): string {
+  const display = projectDisplayPath(projectRoot, absoluteDir)
+  return display.length === 0 ? '.' : display
+}
+
+/**
+ * Discover, reconcile, and render one step's subdirectory transitions.
+ *
+ * Discovery only runs when the plan allows it; reconciliation still runs with an
+ * empty allowed set so that switching subdirectory discovery (or README
+ * appending) off retracts the scopes it owns on the very next step.
+ */
 async function composeNested(
   config: ResolvedConfig,
   policy: Policy,
-  state: SessionState,
+  plan: NestedPlan | null,
   visible: VisibleInstructions,
-  cwd: string,
   projectRoot: string,
   fileSystem: FileSystem | undefined,
   signal: AbortSignal,
-  includeKnownDirs: boolean,
 ): Promise<UserMessage[]> {
-  const dirs = absorbTouchedDirs(state, cwd)
-  if (includeKnownDirs) for (const dir of state.knownDirs) dirs.add(dir)
-  if (dirs.size === 0) return []
-
-  const changes: NestedChange[] = []
-  const removals: string[] = []
-  for (const dir of [...dirs].sort()) {
-    const displayDir = projectDisplayPath(projectRoot, dir)
-    const files = await discoverScope(config, dir, projectRoot, fileSystem, signal)
-    const present = new Set(files.map(file => file.displayPath))
-    for (const scope of visible.loaded.keys()) {
-      if (visible.baselineScopes.has(scope)) continue
-      if (directoryOfDisplayPath(scope) !== displayDir || present.has(scope)) continue
-      removals.push(scope)
-    }
-    for (const file of files) {
-      const previous = visible.loaded.get(file.displayPath)
-      if (previous?.digest === file.digest) continue
-      changes.push({ action: previous === undefined ? 'set' : 'replace', file })
+  const probed = new Map<string, InstructionFile[]>()
+  if (plan !== null) {
+    for (const dir of plan.dirs) {
+      const displayDir = nestedDisplayDirectory(projectRoot, dir)
+      probed.set(displayDir, await discoverScope(config, dir, projectRoot, fileSystem, signal, plan.candidates))
     }
   }
+
+  const { changes, removals } = reconcileNested({
+    visible,
+    allowed: plan?.candidates ?? [],
+    probed,
+  })
 
   const messages: UserMessage[] = []
   const source = sourceRecord(policy, projectRoot)
@@ -330,11 +326,13 @@ function describePolicy(policy: Policy, locked: boolean, details: readonly strin
   const rootValue = policy.root === 'custom'
     ? m.rootCustom(policy.file === null ? '' : displayFileValue(policy.file))
     : policy.root === 'off' ? m.rootOff : m.rootDefault
+  const inactive = policy.nested ? '' : m.inactiveSuffix
   return [
     m.title,
     `${m.rootLabel}: ${rootValue}`,
     `${m.globalLabel}: ${policy.global ? m.on : m.off}`,
     `${m.nestedLabel}: ${policy.nested ? m.on : m.off}`,
+    `${m.readmeLabel}: ${policy.readme ? m.on : m.off}${inactive}`,
     ...details,
     locked ? m.lockedNotice : m.changeHint,
   ].join('\n')
@@ -418,13 +416,9 @@ type ImportOutcome = { readonly kind: 'imported'; readonly file: string } | Comm
 async function importAttachment(
   ctx: PluginContext,
   config: ResolvedConfig,
-  rest: string,
+  ref: AttachmentRef,
   m: Messages,
 ): Promise<ImportOutcome> {
-  const ref = parseAttachArgs(rest)
-  if (ref === undefined) {
-    return { kind: 'error', text: m.usageAttach }
-  }
   const attachments = ctx.get('attachments')
   if (attachments === undefined) {
     return { kind: 'error', text: m.importUnavailable }
@@ -462,57 +456,65 @@ async function importAttachment(
   }
 }
 
+/** Refusal text for one capability that cannot be written now. */
+function blockedText(state: CapState, m: Messages): string | undefined {
+  if (state.canWrite) return undefined
+  return state.why?.kind === 'parent-off' ? m.parentOffError : m.lockedError
+}
+
 /** Handle one `/instructions` command. */
 async function runInstructionsCommand(
   ctx: PluginContext,
   config: ResolvedConfig,
   invocation: CommandInvocation,
+  states: WeakMap<object, SessionState>,
   official?: OfficialLoader,
 ): Promise<CommandResult> {
   // The command result is the only reader-facing text this plugin owns, so the
   // language follows the reader; model-visible frames stay English.
   const m = messagesFor(resolveCommandLocale(config.locale, { configEditor: ctx.get('configEditor') }))
   const session = invocation.agent.session
+  let state = states.get(session)
+  if (state === undefined) {
+    state = createSessionState()
+    states.set(session, state)
+  }
   const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
   const current = replayPolicy(events, config.policy)
   // A turn or step already started: root/file/user-global are creation-time facts.
   const locked = events.some(event => event.type === 'turn/start' || event.type === 'step/start')
-  const input = invocation.rawInput.trim()
-  const [verb = '', ...rest] = input.split(/\s+/)
-  const value = rest.join(' ')
-  const commit = (next: Policy): CommandResult => ({ kind: 'success', text: describePolicy(next, locked, [], m) })
-  if (verb === '' || verb === 'show') {
+  const caps = evaluateCaps(current, locked)
+  const parsed = parseInstructionsArgs(invocation.rawInput.trim(), current)
+  if (parsed.kind === 'error') return { kind: 'error', text: m[parsed.usage] }
+
+  if (parsed.kind === 'show') {
     const details = await describeSessionDetails(ctx, config, current, invocation.agent, official, m)
     return { kind: 'success', text: describePolicy(current, locked, details, m) }
   }
-  if (verb === 'nested') {
-    if (value !== 'on' && value !== 'off') return { kind: 'error', text: m.usageNested }
-    return commit({ ...current, nested: value === 'on' })
-  }
-  if (locked) {
-    return { kind: 'error', text: m.lockedError }
-  }
-  if (verb === 'global') {
-    if (value !== 'on' && value !== 'off') return { kind: 'error', text: m.usageGlobal }
-    return commit({ ...current, global: value === 'on' })
-  }
-  if (verb === 'root') {
-    if (value.startsWith('attach ')) {
-      const imported = await importAttachment(ctx, config, value.slice('attach '.length).trim(), m)
-      if (imported.kind !== 'imported') return imported
-      return commit({ ...current, root: 'custom', file: imported.file })
+
+  const blocked = blockedText(caps[parsed.cap], m)
+  if (blocked !== undefined) return { kind: 'error', text: blocked }
+
+  if (parsed.kind === 'set') {
+    // A one-shot modifier is not policy: it only arms the next compose.
+    if (parsed.backfill === true) state.pendingBackfill = true
+    const text = describePolicy(parsed.next, locked, [], m)
+    return {
+      kind: 'success',
+      text: parsed.backfill === true ? `${text}\n${m.sweepBackfill}` : text,
     }
-    if (value === 'default') return commit({ ...current, root: 'default', file: null })
-    if (value === 'off') return commit({ ...current, root: 'off', file: null })
-    if (value.startsWith('custom ')) {
-      const file = value.slice('custom '.length).trim()
-      if (file.length === 0) return { kind: 'error', text: m.usageCustomRoot }
-      return commit({ ...current, root: 'custom', file })
-    }
-    return { kind: 'error', text: m.usageRoot }
   }
-  return { kind: 'error', text: m.usageShow }
+
+  const imported = await importAttachment(ctx, config, parsed.ref, m)
+  if (imported.kind !== 'imported') return imported
+  return {
+    kind: 'success',
+    text: describePolicy({ ...current, root: 'custom', file: imported.file }, locked, [], m),
+  }
 }
+
+/** Row fields that were renamed to the shipped names; their values are ignored. */
+const LEGACY_FIELDS = ['candidates', 'localCandidates'] as const
 
 /**
  * Install the policy loader.
@@ -522,6 +524,17 @@ async function runInstructionsCommand(
  * @throws when the row configuration cannot be used.
  */
 export function apply(ctx: PluginContext, raw: RawConfig | undefined, official?: OfficialLoader): void {
+  const rawRecord = raw as Record<string, unknown> | undefined
+  if (rawRecord !== undefined) {
+    for (const field of LEGACY_FIELDS) {
+      if (Object.hasOwn(rawRecord, field)) {
+        ctx.logger.warn(
+          'instructions-policy: `%s` was renamed to the shipped field name and is ignored; use `instructionFileCandidates` / `localInstructionFileCandidates`',
+          field,
+        )
+      }
+    }
+  }
   const config = resolveConfig(raw)
   const states = new WeakMap<object, SessionState>()
 
@@ -577,8 +590,8 @@ export function apply(ctx: PluginContext, raw: RawConfig | undefined, official?:
       // executes it as soon as the composer sees the token, so
       // `/instructions root off` never becomes arguments. The hint is also the
       // composer's placeholder after the claimed command chip.
-      input: { hint: 'show | root default|off|custom <path> | global on|off | nested on|off' },
-      handler: (invocation) => runInstructionsCommand(ctx, config, invocation, official),
+      input: { hint: 'show | root default|off|custom <path> | global on|off | nested on [backfill]|off | readme on [backfill]|off' },
+      handler: (invocation) => runInstructionsCommand(ctx, config, invocation, states, official),
     }))
   }
 }

@@ -1,0 +1,6 @@
+# 工作区 README
+
+WORKSPACE_README_MARKER_888：这条来自 `sub/README.md`，也就是**工作区本身**的 README。
+
+README 只参与“子目录追加”，而 baseline 只读 AGENTS/CLAUDE 候选；工作区本身也不在“更深的子目录”里，
+所以这条指令在任何场景都不应出现在模型上下文中。它是一块负向对照。

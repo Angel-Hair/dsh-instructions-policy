@@ -53,8 +53,13 @@ export interface SessionState {
   policy?: Policy
   /** Session log length at the last policy read. */
   policySeq: number
-  /** Whether nested discovery was active at the previous step. */
-  nestedActive: boolean
+  /** Whether a turn or step has started, which fixes the creation-time policy. */
+  locked: boolean
+  /**
+   * One-shot back-fill requested by the next command. Consumed by the next
+   * compose; never persisted and never replayed.
+   */
+  pendingBackfill?: boolean
 }
 
 /** Create an empty visible instruction set. */
@@ -76,7 +81,7 @@ export function createSessionState(): SessionState {
     touched: new Set(),
     knownDirs: new Set(),
     policySeq: 0,
-    nestedActive: true,
+    locked: false,
   }
 }
 
