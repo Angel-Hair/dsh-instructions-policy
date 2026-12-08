@@ -126,10 +126,10 @@ Web 端每次重新打开这两项都会询问一次，并提示补全可能增�
 ### 升级 / 卸载
 
 ```sh
-# npm / GitHub 安装：升级到最新版本（含跨 minor / major）
+# 先删除包缓存，以防止更新失败
+pnpm cache delete dsh-instructions-policy
+# 升级到最新版本
 dsh plugin --profile web update --latest dsh-instructions-policy
-
-# link 安装：在仓库里 git pull 后重启 dsh web 即可
 
 # 卸载：依赖和 dsh.profile.bundles 里的条目会一起移除
 dsh plugin --profile web remove dsh-instructions-policy
