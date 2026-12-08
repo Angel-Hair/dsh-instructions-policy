@@ -125,6 +125,8 @@ Web 端每次重新打开这两项都会询问一次，并提示补全可能增�
 
 ### 升级 / 卸载
 
+**升级优先推荐在 Web 端的插件页面点击更新按钮，它是“宿主托管更新”，最接近 VS Code/HACS 的模式，也最不容易被 pnpm 缓存影响。**
+
 ```sh
 # 先删除包缓存，以防止更新失败
 pnpm cache delete dsh-instructions-policy
